@@ -50,7 +50,8 @@ def test_run_in_transaction_binds_params_only_where_used():
     assert conn.committed
     params = {stmt: p for stmt, p in conn.log}
     assert params["DELETE FROM raw.t WHERE d >= %(cutoff)s"] == {"cutoff": "2026-11-20"}
-    assert params["INSERT INTO raw.t SELECT * FROM raw._load_t"] is None   # no placeholder -> no params
+    evolve = next(stmt for stmt in params if stmt.startswith("DO $evolve$"))
+    assert params[evolve] is None   # no placeholder -> no params (its %I / %s belong to format())
 
 
 def test_run_in_transaction_rolls_back_on_error():
@@ -60,3 +61,13 @@ def test_run_in_transaction_rolls_back_on_error():
     except RuntimeError:
         pass
     assert conn.rolled_back and not conn.committed
+
+
+def test_inserts_by_name_and_adds_new_columns():
+    """A new Spark column must not break the publish: the INSERT is by name, missing columns are added."""
+    sql = window_refresh_sql("raw.rt_arrival_gps_check", "raw._load_rt_arrival_gps_check", "service_date")
+    assert not any("SELECT * FROM" in s for s in sql)
+    evolve = next(s for s in sql if s.startswith("DO $evolve$"))
+    assert "ALTER TABLE raw.rt_arrival_gps_check ADD COLUMN" in evolve
+    assert "INSERT INTO raw.rt_arrival_gps_check (%s) SELECT %s FROM raw._load_rt_arrival_gps_check" in evolve
+    assert "%(" not in evolve   # run_in_transaction must not bind parameters into the DO block

@@ -958,3 +958,35 @@ docker compose exec airflow-scheduler airflow dags unpause dbt_build
 - Then refresh Power BI (**Refresh → Schema and data**) and the web map snapshot (`scripts/refresh_webmap_data.sh`).
 
 **Corrected finding:** on-time is best in the early morning (74–76% at 4–6 AM) and worst in the afternoon rush (**52% at 4 PM**, about 24% late), recovering to 65–67% in the evening.
+
+## Step 50: Stress-test the GPS validation (is the finding an artifact of the method?)
+
+**The challenge (from a review):** GPS fixes are captured about every 30 s, so a GPS-derived arrival time is uncertain by up to a fix interval, and the on-time window starts at 1 minute early. Arrivals near that edge could land on either side.
+
+**What's true and what isn't:**
+- The times are not poll times. The GPS time is the fix's own timestamp from the bus (`vehicle_ts`), and the feed's arrival is the feed's own `arrival_time`. The 30 s poll matters only because it spaces the fixes we keep about 30 s apart.
+- The closest fix to the stop is within about ±15 s of the real pass (half the spacing), for a moving bus.
+- Random ±15 s errors mostly cancel in the totals. They can't, by themselves, move "early" from 17.8% to 11.7% in one direction.
+- **A systematic risk the review didn't name: dwell.** While a bus waits at a stop, several fixes sit near it, and "closest to the stop" can pick one from the middle or end of the wait. That makes the GPS time late in one direction only, which would make the feed look ahead of the bus. So part of the finding could come from the matching method.
+
+**The fix: a second, arrival-based GPS estimate** (`prepare_arrival_gps_check` in `src/atl_transit/spark_jobs.py`):
+1. Keep the closest fix (`gps_offset_s`) for comparison.
+2. Add the **zone entry**: the first fix within 50 m of the stop on the approach (at or before the closest fix). Window functions over each arrival's fixes: `min_by(...).over(per_arrival)` for the closest fix, `lag()` over the fixes in time order for the fix before each one.
+3. **Interpolate** between the entry fix and the fix before it to the moment the bus crossed 50 m: `t0 + (t − t0) × (d0 − 50) / (d0 − d)`. Without interpolation, "first fix inside the zone" would lean about 15 s late, the same problem in another form.
+4. Refuse to guess: no estimate when the two fixes are more than 90 s apart, or when the first fix in the window is already inside the zone. New columns: `gps_arrive_ts`, `gps_arrive_offset_s`, `gps_arrive_gap_s`.
+5. Unit tests include a dwelling bus: the closest fix says the feed is a minute ahead, the zone entry says it's 5 s behind.
+
+**The sensitivity mart** `mart_gps_method_sensitivity`: early / on-time / late shares for three ways to time the same arrivals (feed, closest fix, zone entry), with the on-time boundaries as defined and moved 15 s either way, plus the share of arrivals within 15 s of a boundary. A finding that holds across methods and shifts isn't an artifact; one that flips is reported as uncertain.
+
+**Schema evolution in the warehouse load:** the publish step used `INSERT INTO target SELECT * FROM load`, which breaks when Spark adds a column. It's now one `DO` block (`warehouse_sql.py`) that adds any column the load table has and the target lacks (`ALTER TABLE ... ADD COLUMN`, types read from `pg_attribute`), then inserts **by column name**. Adding a column doesn't break the dbt views on the table. Tested against Postgres 17: new columns, a different column order, an existing dependent view, and a brand-new target.
+
+**Deploying it:**
+```bash
+git pull && docker compose up -d                                  # on the server
+docker compose exec airflow-scheduler airflow dags pause dbt_build
+# backfill the new columns for every day, not just the 2-day window:
+docker compose exec -e WAREHOUSE_GPS_LOOKBACK_DAYS=60 airflow-scheduler airflow dags test warehouse_load_rt_gps
+docker compose exec airflow-scheduler airflow dags unpause dbt_build
+docker compose exec airflow-scheduler airflow dags trigger dbt_build
+```
+Then read the answer: `select * from marts.mart_gps_method_sensitivity order by 1, 2;`

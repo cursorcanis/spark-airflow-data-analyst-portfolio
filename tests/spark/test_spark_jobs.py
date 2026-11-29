@@ -157,3 +157,47 @@ def test_prepare_arrival_gps_check_finds_closest_fix_and_offset(spark):
     assert out["T1"].gps_offset_s == -90 and out["T1"].gps_confirmed
     assert out["T1"].gps_min_dist_m < 15
     assert out["T9"].gps_pings_in_window == 0 and not out["T9"].gps_confirmed and out["T9"].gps_offset_s is None
+    # Zone entry: 211 m at +60 s, 9 m at +90 s -> crosses 50 m at about +84 s.
+    assert abs(out["T1"].gps_arrive_offset_s - (-84)) <= 1 and out["T1"].gps_arrive_gap_s == 30
+    assert out["T9"].gps_arrive_ts is None and out["T9"].gps_arrive_offset_s is None
+
+
+M_PER_DEG_LAT = 111_195.0
+
+
+def test_gps_arrive_handles_dwell_and_refuses_bad_interpolation(spark):
+    """A bus that dwells at the stop: the closest fix is late in the dwell, the zone entry is the arrival."""
+    obs = datetime(2026, 11, 23, 13, 5, tzinfo=UTC)
+    t = int(obs.timestamp())
+    lat0, lon = 33.7539, -84.3916
+
+    def south(m):   # a point m metres south of the stop (negative = north)
+        return lat0 - m / M_PER_DEG_LAT
+
+    arrivals = spark.createDataFrame(
+        [(date(2026, 11, 23), trip, 1, "S1", obs, True) for trip in ("DWELL", "GAP", "FIRSTFIX")],
+        "service_date date, trip_id string, stop_sequence int, stop_id string, observed_arrival_ts timestamp, "
+        "has_schedule boolean")
+    stops = spark.createDataFrame([("S1", lat0, lon)], "stop_id string, stop_lat double, stop_lon double")
+    pings = spark.createDataFrame([
+        # DWELL: arrives right when the feed says, waits ~60 s, leaves north.
+        ("DWELL", t - 30, south(200), lon),
+        ("DWELL", t, south(20), lon),        # first fix in the 50 m zone
+        ("DWELL", t + 30, south(2), lon),
+        ("DWELL", t + 60, south(0), lon),    # closest fix: mid-dwell
+        ("DWELL", t + 90, south(-300), lon),
+        # GAP: the fix before the zone entry is 150 s earlier: too far apart to interpolate.
+        ("GAP", t - 150, south(800), lon),
+        ("GAP", t, south(10), lon),
+        # FIRSTFIX: the first fix in the window is already inside the zone: no fix to interpolate from.
+        ("FIRSTFIX", t, south(10), lon),
+        ("FIRSTFIX", t + 30, south(-200), lon),
+    ], "trip_id string, vehicle_ts long, latitude double, longitude double")
+    out = {r.trip_id: r for r in prepare_arrival_gps_check(arrivals, pings, stops).collect()}
+
+    dwell = out["DWELL"]
+    assert dwell.gps_offset_s == -60                       # closest fix makes the feed look a minute ahead
+    assert abs(dwell.gps_arrive_offset_s - 5) <= 1         # 200 m -> 20 m crosses 50 m at t - 5 s
+    assert dwell.gps_arrive_gap_s == 30
+    assert out["GAP"].gps_confirmed and out["GAP"].gps_arrive_ts is None
+    assert out["FIRSTFIX"].gps_confirmed and out["FIRSTFIX"].gps_arrive_ts is None

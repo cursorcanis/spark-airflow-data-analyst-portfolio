@@ -79,8 +79,9 @@ INSERT INTO raw.rt_vehicle_pings VALUES
 -- GPS check per arrival. gps_offset_s = feed arrival - GPS pass. T2's "early" (-180 s) is really -30 s by GPS.
 CREATE TABLE raw.rt_arrival_gps_check (service_date date, trip_id text, stop_sequence int, stop_id text,
     observed_arrival_ts timestamptz, gps_pings_in_window bigint, gps_min_dist_m double precision,
-    gps_closest_ts timestamptz, gps_offset_s int, gps_confirmed boolean);
+    gps_closest_ts timestamptz, gps_offset_s int, gps_confirmed boolean,
+    gps_arrive_ts timestamptz, gps_arrive_offset_s int, gps_arrive_gap_s int);
 INSERT INTO raw.rt_arrival_gps_check VALUES
-    ('2026-11-23', 'T1', 1, 'S1', '2026-11-23 13:02:00', 3, 5.0, '2026-11-23 13:01:30', 30, true),     -- on time either way
-    ('2026-11-23', 'T1', 2, 'S2', '2026-11-23 13:20:00', 0, NULL, NULL, NULL, false),                  -- no GPS
-    ('2026-11-23', 'T2', 1, 'S1', '2026-11-23 13:57:00', 40, 20.0, '2026-11-23 13:59:30', -150, true); -- early -> on time
+    ('2026-11-23', 'T1', 1, 'S1', '2026-11-23 13:02:00', 3, 5.0, '2026-11-23 13:01:30', 30, true, '2026-11-23 13:01:25', 35, 30),     -- on time either way
+    ('2026-11-23', 'T1', 2, 'S2', '2026-11-23 13:20:00', 0, NULL, NULL, NULL, false, NULL, NULL, NULL),                  -- no GPS
+    ('2026-11-23', 'T2', 1, 'S1', '2026-11-23 13:57:00', 40, 20.0, '2026-11-23 13:59:30', -150, true, '2026-11-23 13:59:50', -170, 30); -- early -> on time

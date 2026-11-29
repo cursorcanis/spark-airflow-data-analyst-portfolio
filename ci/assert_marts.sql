@@ -23,6 +23,13 @@ SELECT 1 / (CASE WHEN (SELECT bool_and(event_hour_local = 8 AND is_weekday_peak)
 SELECT 1 / (CASE WHEN (SELECT arrivals FROM marts.mart_gps_validation WHERE feed_class = 'early' AND gps_class = 'on_time') = 1
                   AND (SELECT arrivals FROM marts.mart_gps_validation WHERE feed_class = 'late' AND gps_class = 'not_confirmed') = 1
             THEN 1 ELSE 0 END) AS gps_validation_ok;
+-- GPS method sensitivity: of the 2 arrivals with both GPS estimates, the feed calls 1 early (T2, -180 s);
+-- closest fix (-30 s) and zone entry (-10 s) both call it on time, also with the boundary moved 15 s.
+SELECT 1 / (CASE WHEN (SELECT pct_early FROM marts.mart_gps_method_sensitivity WHERE method = 'feed' AND boundary_shift_s = 0) = 50.0
+                  AND (SELECT max(pct_early) FROM marts.mart_gps_method_sensitivity WHERE method <> 'feed') = 0.0
+                  AND (SELECT median_offset_s FROM marts.mart_gps_method_sensitivity WHERE method = 'gps_zone_entry' AND boundary_shift_s = 0) = -68
+                  AND (SELECT count(*) FROM marts.mart_gps_method_sensitivity) = 9
+            THEN 1 ELSE 0 END) AS gps_sensitivity_ok;
 -- segment delay: T1 is 120 s late at S1 and 600 s late at S2 -> 480 s added on S1 -> S2
 SELECT 1 / (CASE WHEN (SELECT avg_delay_added_s FROM marts.mart_segment_delay WHERE from_stop_id = 'S1' AND to_stop_id = 'S2') = 480
             THEN 1 ELSE 0 END) AS segment_delay_ok;

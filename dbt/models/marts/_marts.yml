@@ -109,6 +109,17 @@ models:
           arguments:
             columns: [from_stop_id, to_stop_id]
 
+  - name: mart_gps_method_sensitivity
+    description: >
+      Robustness check of the GPS validation. Early / on-time / late shares for three ways to time an arrival
+      (feed, closest GPS fix, interpolated entry into 50 m of the stop), with the on-time boundaries as
+      defined and shifted 15 s either way (the timing uncertainty of 30-second GPS fixes). Same arrivals in
+      every row: only those with both GPS estimates.
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: [method, boundary_shift_s]
+
   - name: mart_gps_validation
     description: >
       Confusion matrix of the feed's on-time class vs the class from the bus's GPS pass time.

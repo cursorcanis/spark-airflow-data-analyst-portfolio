@@ -176,17 +176,26 @@ def prepare_vehicle_pings(vp: DataFrame) -> DataFrame:
 
 
 GPS_CHECK_COLUMNS = ["service_date", "trip_id", "stop_sequence", "stop_id", "observed_arrival_ts",
-                     "gps_pings_in_window", "gps_min_dist_m", "gps_closest_ts", "gps_offset_s", "gps_confirmed"]
+                     "gps_pings_in_window", "gps_min_dist_m", "gps_closest_ts", "gps_offset_s", "gps_confirmed",
+                     "gps_arrive_ts", "gps_arrive_offset_s", "gps_arrive_gap_s"]
 
 
 def prepare_arrival_gps_check(arrivals: DataFrame, pings: DataFrame, stops: DataFrame,
-                              window_s: int = 1200, confirm_m: float = 150.0) -> DataFrame:
-    """Checks each feed-reported arrival against the bus's own GPS track.
+                              window_s: int = 1200, confirm_m: float = 150.0,
+                              arrive_m: float = 50.0, max_gap_s: int = 90) -> DataFrame:
+    """Checks each feed-reported arrival against the bus's own GPS track, with two GPS estimates.
 
-    For every arrival, look at that trip's GPS fixes within +/- window_s of the reported time and find the
-    fix closest to the stop. gps_offset_s = reported arrival - time of that closest fix (positive = the feed
-    says the bus came later than GPS shows). gps_confirmed = the bus really came within confirm_m of the stop.
-    Fixes are ~30 s apart, so the closest fix is within ~15 s of the true pass time.
+    For every arrival, look at that trip's GPS fixes within +/- window_s of the reported time.
+
+    1. Closest fix: the fix nearest the stop. gps_offset_s = reported arrival - time of that fix (positive =
+       the feed says the bus came later than GPS shows). gps_confirmed = the bus came within confirm_m.
+       Weakness: while a bus dwells at the stop several fixes sit near it, and the nearest can be mid-dwell
+       or at departure, so this estimate leans late (it makes the feed look ahead of the bus).
+    2. Zone entry (arrival): the first fix within arrive_m of the stop on the approach (at or before the
+       closest fix), linearly interpolated with the fix before it to the moment the bus crossed arrive_m.
+       Fixes are ~30 s apart, so without interpolation this would lean ~15 s late too. Only set when the
+       bracketing fixes are at most max_gap_s apart (gps_arrive_gap_s), so the interpolation is trustworthy.
+       gps_arrive_offset_s = reported arrival - interpolated entry time.
     """
     a = (arrivals.filter("has_schedule")
          .join(stops.select("stop_id", "stop_lat", "stop_lon"), "stop_id")
@@ -198,16 +207,36 @@ def prepare_arrival_gps_check(arrivals: DataFrame, pings: DataFrame, stops: Data
     cond = ((F.col("a.trip_id") == F.col("p.p_trip_id"))
             & F.col("p.ping_epoch").between(F.col("a.obs_epoch") - window_s, F.col("a.obs_epoch") + window_s))
     keys = ["service_date", "trip_id", "stop_sequence", "stop_id", "observed_arrival_ts", "obs_epoch"]
-    agg = (a.join(p, cond, "left")
-           .withColumn("_dist", haversine_m(F.col("stop_lat"), F.col("stop_lon"), F.col("p_lat"), F.col("p_lon")))
-           .groupBy(*keys)
+    per_arrival = Window.partitionBy(*keys)
+    in_time_order = per_arrival.orderBy("ping_epoch")
+    track = (a.join(p, cond, "left")
+             .withColumn("_dist", haversine_m(F.col("stop_lat"), F.col("stop_lon"), F.col("p_lat"), F.col("p_lon")))
+             .withColumn("_closest_epoch", F.min_by("ping_epoch", "_dist").over(per_arrival))
+             .withColumn("_prev_epoch", F.lag("ping_epoch").over(in_time_order))
+             .withColumn("_prev_dist", F.lag("_dist").over(in_time_order))
+             # Fixes inside the arrival zone on the approach; the earliest one is the zone entry.
+             .withColumn("_entry_order", F.when((F.col("_dist") <= arrive_m)
+                                                & (F.col("ping_epoch") <= F.col("_closest_epoch")),
+                                                F.col("ping_epoch"))))
+    agg = (track.groupBy(*keys)
            .agg(F.count("ping_epoch").alias("gps_pings_in_window"),
                 F.min("_dist").alias("_min_dist"),
-                F.min_by("ping_epoch", "_dist").alias("_closest_epoch")))
+                F.first("_closest_epoch").alias("_closest_epoch"),
+                F.min_by(F.struct(F.col("ping_epoch").alias("t"), F.col("_dist").alias("d"),
+                                  F.col("_prev_epoch").alias("t0"), F.col("_prev_dist").alias("d0")),
+                         "_entry_order").alias("_e")))
+    # The fix before the entry is outside the zone (else it would be the entry), so d0 > arrive_m >= d.
+    gap = F.col("_e.t") - F.col("_e.t0")
+    crossed = F.col("_e.t0") + gap * (F.col("_e.d0") - F.lit(arrive_m)) / (F.col("_e.d0") - F.col("_e.d"))
+    arrive_epoch = F.when(gap <= max_gap_s, F.round(crossed).cast("long"))
     return (agg.withColumn("gps_min_dist_m", F.round("_min_dist", 1))
                .withColumn("gps_closest_ts", F.timestamp_seconds("_closest_epoch"))
                .withColumn("gps_offset_s", (F.col("obs_epoch") - F.col("_closest_epoch")).cast("int"))
                .withColumn("gps_confirmed", F.coalesce(F.col("_min_dist") <= confirm_m, F.lit(False)))
+               .withColumn("_arrive_epoch", arrive_epoch)
+               .withColumn("gps_arrive_ts", F.timestamp_seconds("_arrive_epoch"))
+               .withColumn("gps_arrive_offset_s", (F.col("obs_epoch") - F.col("_arrive_epoch")).cast("int"))
+               .withColumn("gps_arrive_gap_s", F.when(F.col("_arrive_epoch").isNotNull(), gap.cast("int")))
                .select(*GPS_CHECK_COLUMNS))
 
 
